@@ -3,8 +3,10 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-hparams.h"
 #include "llama-memory.h"
 
+#include <array>
 #include <unordered_map>
 #include <vector>
 
@@ -244,6 +246,30 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    // per-sequence window of the last committed tokens, see get_prev_tokens()
+    // avoids the full KV cell scan once a sequence is decoding; falls back to the scan until it warms up
+    // note: appended only by apply_ubatch() on real commits (prepare() rolls its memos back with the cells),
+    //       dropped by seq_rm/seq_keep/seq_cp/seq_add/seq_div, which move or remove cells under the memo
+    struct prev_memo {
+        static constexpr uint32_t n_max = LLAMA_MAX_PLE_NGRAM;
+
+        bool      valid    = false; // false after any removal that could have touched this sequence
+        int16_t   len      = 0;     // number of valid consecutive positions ending at last_pos
+        llama_pos last_pos = -1;    // position of the newest appended token
+
+        std::array<llama_token, n_max> tok {}; // entry for position q lives at tok[q % n_max]
+    };
+
+    using prev_memos_t = std::array<prev_memo, LLAMA_MAX_SEQ>;
+
+    // try to fill res from the memos; on false, nothing is written and the caller must run the scan path
+    bool get_prev_tokens_fast(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    // extend the memos with the tokens of a just-committed ubatch
+    void memo_append(const llama_ubatch & ubatch);
+
+    void invalidate_prev_memo(llama_seq_id seq_id);
+
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -307,6 +333,9 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    // per-sequence n-gram predecessor memos, see get_prev_tokens()
+    mutable prev_memos_t prev_memos;
 
     std::vector<kv_layer> layers;
 

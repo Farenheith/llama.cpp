@@ -385,6 +385,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         return true;
     }
 
+    // the n-gram memos cannot track removals, drop what this rm could affect
+    invalidate_prev_memo(seq_id);
+
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
@@ -453,6 +456,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     if (other) {
         return;
     }
+
+    // the dst sequence gains cells with the src history; tracking which positions were copied is not worth it
+    invalidate_prev_memo(seq_id_dst);
 
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
@@ -546,6 +552,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         return;
     }
 
+    // removes cells of every other sequence
+    invalidate_prev_memo(-1);
+
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -575,6 +584,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
+
+    // shifting cell positions invalidates the position bookkeeping of the memo
+    invalidate_prev_memo(seq_id);
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -625,6 +637,9 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
+
+    // dividing cell positions invalidates the position bookkeeping of the memo
+    invalidate_prev_memo(seq_id);
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -762,6 +777,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // apply_ubatch() below extends the n-gram memos, but every ubatch here is rolled back
+    // by cells.set() at the end - real commits happen later in llama_kv_cache_context::apply()
+    prev_memos_t prev_memos_old = prev_memos;
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -806,6 +825,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    prev_memos = prev_memos_old;
 
     if (!success) {
         return {};
@@ -1183,6 +1204,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    memo_append(ubatch);
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -1833,6 +1856,101 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+void llama_kv_cache::invalidate_prev_memo(llama_seq_id seq_id) {
+    if (hparams.ple_n_heads == 0) {
+        return;
+    }
+
+    if (seq_id < 0) {
+        for (auto & m : prev_memos) {
+            m = prev_memo();
+        }
+        return;
+    }
+
+    if ((size_t) seq_id < LLAMA_MAX_SEQ) {
+        prev_memos[seq_id] = prev_memo();
+    }
+}
+
+bool llama_kv_cache::get_prev_tokens_fast(
+        const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+    if (!ubatch.token || hparams.ple_n_heads == 0) {
+        return false;
+    }
+
+    assert(n <= prev_memo::n_max);
+
+    // pass 1: every token must be served by a single sequence whose memo covers its window
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1) {
+            return false;
+        }
+
+        const auto & m = prev_memos[ubatch.seq_id[i][0]];
+
+        // memo entries are consecutive positions [last_pos - len + 1, last_pos] by construction
+        if (!m.valid || (uint32_t) m.len < n) {
+            return false;
+        }
+
+        const llama_pos oldest = m.last_pos - m.len + 1;
+
+        if (ubatch.pos[i] > m.last_pos || ubatch.pos[i] - (llama_pos) n < oldest) {
+            return false;
+        }
+    }
+
+    // pass 2: read the windows out of the memos
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const auto & m = prev_memos[ubatch.seq_id[i][0]];
+
+        for (uint32_t j = 0; j < n; ++j) {
+            const llama_pos p = ubatch.pos[i] - (llama_pos) (n - j);
+
+            res[i*n + j] = m.tok[p % prev_memo::n_max];
+        }
+    }
+
+    return true;
+}
+
+// extend the memos with the tokens just committed by apply_ubatch()
+// call only on real commits, not from prepare() which rolls its ubatches back
+void llama_kv_cache::memo_append(const llama_ubatch & ubatch) {
+    if (hparams.ple_n_heads == 0) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        // a shared token is ambiguous for the per-seq memos, and an embd batch has no ids to memoize
+        if (ubatch.n_seq_id[i] != 1 || !ubatch.token) {
+            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                invalidate_prev_memo(ubatch.seq_id[i][s]);
+            }
+            continue;
+        }
+
+        auto & m = prev_memos[ubatch.seq_id[i][0]];
+
+        const llama_pos pos = ubatch.pos[i];
+
+        if (!m.valid || pos != m.last_pos + 1) {
+            // history broke (new sequence, K-shift, chunk gap): restart the memo at this token
+            m.valid    = true;
+            m.len      = 0;
+            m.last_pos = pos - 1;
+        }
+
+        const uint32_t w = prev_memo::n_max;
+
+        m.tok[pos % w] = ubatch.token[i];
+
+        m.last_pos = pos;
+        m.len      = std::min<int>(m.len + 1, (int) w);
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -1843,10 +1961,13 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         return;
     }
 
-    // note: apply_ubatch() has already stored the current ubatch, so the cells cover the tokens
-    //       of this very ubatch as well, which is what we want
-    // the nearest cell at or before a position also resolves M-RoPE gaps, where multiple tokens
-    // share the same temporal pos
+    // the memos cover the recent history of each sequence, no need to scan the cells
+    if (get_prev_tokens_fast(ubatch, n, res)) {
+        return;
+    }
+
+    // note: apply_ubatch() has already stored the current ubatch, so the lookups below
+    //       resolve tokens of this very ubatch as well, which is what we want
 
     // an embd (multimodal) ubatch can repeat one position for a whole image, so positions
     // do not encode the token order; resolve its predecessors by ubatch order instead
